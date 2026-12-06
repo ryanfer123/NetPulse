@@ -5,20 +5,16 @@
 #  |  \| |/ -_)  _|  _/ || | (_-</ -_) 
 #  |_|\_|\___|\___|_|   \_,_|_/__/\___| 
 #
-#  NetPulse Campus WiFi Auto-Login CLI
+#  NetPulse Campus WiFi Monitoring CLI
 # ============================================================================
 
 set -uo pipefail
 
 # ── Configuration ───────────────────────────────────────────────────────────
-PORTAL_URL="http://phc.prontonetworks.com/cgi-bin/authlogin"
-REDIRECT_URI="http://example.com"
-SERVICE_NAME="ProntoAuthentication"
 KEYCHAIN_SERVICE="netpulse-autologin"
-KEYCHAIN_ACCOUNT_USER="wifi-username"
-KEYCHAIN_ACCOUNT_PASS="wifi-password"
 KEYCHAIN_ACCOUNT_DATALIMIT="wifi-data-limit"
-CRED_FILE="$HOME/.netpulse-credentials"
+LEGACY_CRED_FILE="$HOME/.netpulse-credentials"
+DATA_LIMIT_FILE="$HOME/.netpulse-data-limit"
 CHECK_INTERVAL=60
 LOG_FILE="$HOME/.netpulse-autologin.log"
 DATA_FILE="$HOME/.netpulse-data-usage.dat"
@@ -27,12 +23,12 @@ LAUNCHAGENT_LABEL="com.user.netpulse"
 LAUNCHAGENT_PLIST="$HOME/Library/LaunchAgents/${LAUNCHAGENT_LABEL}.plist"
 SYSTEMD_SERVICE="netpulse.service"
 MAX_LOG_LINES=1000
-VERSION="5.0.9"
-SP_CACHE_FILE="/tmp/.netpulse-cache"
+VERSION="5.0.10"
+SP_CACHE_FILE="$HOME/.netpulse-cache"
+DATA_WARN_FILE="$HOME/.netpulse-data-warned"
 
 OS=$(uname -s)
 
-# NOTE: TARGET_SSID and DATA_LIMIT are loaded after get_credential() is defined below.
 
 # ── ANSI Colors ─────────────────────────────────────────────────────────────
 RST='\033[0m'; BOLD='\033[1m'; DIM='\033[2m'
@@ -128,36 +124,19 @@ get_historical_usage() {
     fi
 }
 
-# ── Credentials ─────────────────────────────────────────────────────────────
-store_credential() {
-    if [[ "$OS" == "Darwin" ]]; then
-        security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$1" 2>/dev/null || true
-        security add-generic-password -s "$KEYCHAIN_SERVICE" -a "$1" -w "$2"
-    else
-        touch "$CRED_FILE"
-        chmod 600 "$CRED_FILE"
-        if grep -q "^${1}=" "$CRED_FILE" 2>/dev/null; then
-            sed -i "s/^${1}=.*/${1}=${2}/" "$CRED_FILE"
-        else
-            echo "${1}=${2}" >> "$CRED_FILE"
-        fi
+# ── Usage preferences ────────────────────────────────────────────────────
+# Do not retrieve old login credentials. Fall back only to the old usage limit.
+read_data_limit() {
+    if [[ -f "$DATA_LIMIT_FILE" ]]; then
+        cat "$DATA_LIMIT_FILE"
+    elif [[ "$OS" == "Darwin" ]]; then
+        security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT_DATALIMIT" -w 2>/dev/null
+    elif [[ -f "$LEGACY_CRED_FILE" ]]; then
+        awk -F= '$1 == "wifi-data-limit" {print $2; exit}' "$LEGACY_CRED_FILE"
     fi
 }
-
-get_credential() {
-    if [[ "$OS" == "Darwin" ]]; then
-        security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$1" -w 2>/dev/null
-    else
-        [[ -f "$CRED_FILE" ]] && grep "^${1}=" "$CRED_FILE" 2>/dev/null | cut -d= -f2-
-    fi
-}
-
-has_credentials() {
-    get_credential "$KEYCHAIN_ACCOUNT_USER" >/dev/null 2>&1 && get_credential "$KEYCHAIN_ACCOUNT_PASS" >/dev/null 2>&1
-}
-
-# ── Load Config (must be after get_credential is defined) ───────────────────
-DATA_LIMIT=$(get_credential "$KEYCHAIN_ACCOUNT_DATALIMIT" 2>/dev/null || true)
+DATA_LIMIT=$(read_data_limit || true)
+[[ "$DATA_LIMIT" =~ ^[1-9][0-9]{0,8}$ ]] || DATA_LIMIT=""
 
 # ── Fast WiFi Info (ioreg / nmcli) ──────────────────────────────────────────
 get_ssid_fast() {
@@ -570,146 +549,15 @@ cmd_ping_monitor() {
     done
 }
 
-# ── Login ───────────────────────────────────────────────────────────────────
-get_gateway_ip() {
-    if [[ "$OS" == "Darwin" ]]; then
-        route -n get default 2>/dev/null | awk '/gateway:/ {print $2}'
-    else
-        ip route 2>/dev/null | awk '/default/ {print $3}'
-    fi
-}
-
-do_login() {
-    local username password
-    username=$(get_credential "$KEYCHAIN_ACCOUNT_USER") || true
-    password=$(get_credential "$KEYCHAIN_ACCOUNT_PASS") || true
-    [[ -z "$username" || -z "$password" ]] && return 2
-
-    log "Attempting login as '$username'..."
-    local response body http_code
-
-    # DNS Security Check (Ported from Latch)
-    # If the captive portal domain does not resolve, we are not on the campus network.
-    local resolves=false
-    if [[ "$OS" == "Darwin" ]]; then
-        # macOS has `host` built-in and always available
-        host phc.prontonetworks.com >/dev/null 2>&1 && resolves=true
-    else
-        # Linux standard is `getent`, avoiding `host` since bind-utils might not be installed,
-        # and avoiding `ping` because campus firewalls might drop ICMP packets causing false failures.
-        getent hosts phc.prontonetworks.com >/dev/null 2>&1 && resolves=true
-    fi
-
-    if [[ "$resolves" == "false" ]]; then
-        log_warn "Portal host does not resolve; refusing to log in to prevent credential leak."
-        if [[ -t 1 ]]; then echo -e "  ${YEL}⚠ Portal host unreachable. Are you sure you are on campus?${RST}"; fi
-        return 1
-    fi
-
-    # Start a spinner in background for visual feedback
-    local spin_pid=""
-    if [[ -t 1 ]]; then
-        (
-            local frames=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
-            local i=0
-            while true; do
-                printf "\r  ${YEL}${frames[$i]} Authenticating...${RST}" >&2
-                i=$(( (i+1) % ${#frames[@]} ))
-                sleep 0.1
-            done
-        ) &
-        spin_pid=$!
-    fi
-
-    local target_url="${PORTAL_URL}"
-    
-    response=$(curl -s -m 10 -w '\n%{http_code}' \
-        -X POST "${target_url}?URI=${REDIRECT_URI}" \
-        -H 'Content-Type: application/x-www-form-urlencoded' \
-        -H 'User-Agent: Mozilla/5.0 (Android)' \
-        --data-urlencode "userId=${username}" \
-        --data-urlencode "password=${password}" \
-        --data-urlencode "serviceName=${SERVICE_NAME}" \
-        2>/dev/null) || true
-
-    http_code=$(echo "$response" | tail -1)
-    
-    # Fallback 1: Try HTTPS (Ported from Latch)
-    if [[ "$http_code" == "000" ]]; then
-        log "HTTP failed. Retrying with HTTPS..."
-        target_url="https://phc.prontonetworks.com/cgi-bin/authlogin"
-        response=$(curl -s -k -m 10 -w '\n%{http_code}' \
-            -X POST "${target_url}?URI=${REDIRECT_URI}" \
-            -H 'Content-Type: application/x-www-form-urlencoded' \
-            -H 'User-Agent: Mozilla/5.0 (Android)' \
-            --data-urlencode "userId=${username}" \
-            --data-urlencode "password=${password}" \
-            --data-urlencode "serviceName=${SERVICE_NAME}" \
-            2>/dev/null) || true
-        http_code=$(echo "$response" | tail -1)
-    fi
-
-    # Fallback 2: Try Gateway IP if DNS resolution completely blocked
-    if [[ "$http_code" == "000" ]]; then
-        local gw; gw=$(get_gateway_ip)
-        if [[ -n "$gw" ]]; then
-            log "DNS resolution failed. Retrying with Gateway IP: $gw..."
-            target_url="http://${gw}/cgi-bin/authlogin"
-            response=$(curl -s -m 10 -w '\n%{http_code}' \
-                -X POST "${target_url}?URI=${REDIRECT_URI}" \
-                -H 'Content-Type: application/x-www-form-urlencoded' \
-                -H 'User-Agent: Mozilla/5.0 (Android)' \
-                --data-urlencode "userId=${username}" \
-                --data-urlencode "password=${password}" \
-                --data-urlencode "serviceName=${SERVICE_NAME}" \
-                2>/dev/null) || true
-            http_code=$(echo "$response" | tail -1)
-        fi
-    fi
-
-    # Stop the spinner
-    if [[ -n "$spin_pid" ]]; then
-        kill "$spin_pid" 2>/dev/null; wait "$spin_pid" 2>/dev/null
-        printf "\r%-40s\r" " " >&2
-    fi
-
-    body=$(echo "$response" | sed '$d')
-
-    if [[ "$http_code" == "301" || "$http_code" == "302" ]]; then
-        log_success "Login successful (Redirect $http_code)."
-        notify "✅ WiFi connected"
-        return 0
-    elif echo "$body" | grep -qi "access granted\|you have successfully connected\|already logged in\|http-equiv=\"refresh\"\|http://example.com"; then
-        log_success "Login successful!"
-        notify "✅ WiFi connected"
-        return 0
-    elif echo "$body" | grep -qi "invalid\|incorrect\|wrong\|denied\|failed"; then
-        log_error "Login failed — invalid credentials."
-        notify "❌ Login failed"
-        return 1
-    else
-        sleep 2
-        has_internet && { log_success "Login OK (verified)."; notify "✅ WiFi connected"; return 0; }
-        log_warn "Login unclear (HTTP $http_code)."
-        return 1
-    fi
-}
-
-do_check_and_login() {
-    rotate_log
-    local ssid; ssid=$(get_ssid_fast)
-    [[ -z "$ssid" ]] && return 0
-    is_target_ssid "$ssid" || return 0
-    has_internet && return 0
-    log "Captive portal detected on '$ssid'."
-    notify "🔄 Connecting to $ssid..."
-    do_login
+# ── Campus sign-in ──────────────────────────────────────────────────────
+print_portal_guidance() {
+    printf '%s\n' "NetPulse does not submit campus credentials. Use VIT's official Wi-Fi sign-in screen."
 }
 
 # ── Service Management ──────────────────────────────────────────────────────
 is_daemon_running() {
     if [[ "$OS" == "Darwin" ]]; then
-        [[ -f "$LAUNCHAGENT_PLIST" ]] && launchctl list 2>/dev/null | grep -q "$LAUNCHAGENT_LABEL"
+        launchctl list "$LAUNCHAGENT_LABEL" >/dev/null 2>&1
     else
         systemctl --user is-active --quiet "$SYSTEMD_SERVICE" 2>/dev/null
     fi
@@ -717,7 +565,6 @@ is_daemon_running() {
 
 cmd_install() {
     echo -e "\n  ${BRAND}${BOLD}NetPulse · Install Service${RST}\n  ${DIM}$(repeat_char '─' 30)${RST}\n"
-    has_credentials || { echo -e "  ${RED}✗ Run: netpulse setup${RST}\n"; return 1; }
     local sp; sp="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
     if [[ "$OS" == "Darwin" ]]; then
@@ -736,13 +583,13 @@ cmd_install() {
 </dict></plist>
 PLIST
         launchctl unload "$LAUNCHAGENT_PLIST" 2>/dev/null || true
-        launchctl load -w "$LAUNCHAGENT_PLIST"
+        launchctl load -w "$LAUNCHAGENT_PLIST" || return 1
     else
         mkdir -p "$HOME/.config/systemd/user"
         local svc_file="$HOME/.config/systemd/user/${SYSTEMD_SERVICE}"
         cat > "$svc_file" <<EOF
 [Unit]
-Description=NetPulse Auto-Login Daemon
+Description=NetPulse Usage Monitor
 After=network.target
 
 [Service]
@@ -755,70 +602,58 @@ StandardError=append:${LOG_FILE}
 [Install]
 WantedBy=default.target
 EOF
-        systemctl --user daemon-reload
-        systemctl --user enable --now "$SYSTEMD_SERVICE" 2>/dev/null
+        systemctl --user daemon-reload || return 1
+        systemctl --user enable --now "$SYSTEMD_SERVICE" || return 1
     fi
     echo -e "  ${BGRN}${BOLD}✓ Installed & started${RST}  ${DIM}(checks every ${CHECK_INTERVAL}s, starts on boot)${RST}\n"
 }
 
 cmd_uninstall() {
-    echo -e "\n  ${BRAND}${BOLD}NetPulse · Uninstall${RST}\n"
-    if [[ "$OS" == "Darwin" ]]; then
-        [[ -f "$LAUNCHAGENT_PLIST" ]] && { launchctl unload "$LAUNCHAGENT_PLIST" 2>/dev/null; rm -f "$LAUNCHAGENT_PLIST"; echo -e "  ${BGRN}✓ Removed macOS LaunchAgent.${RST}"; } || echo -e "  ${DIM}Nothing installed.${RST}"
-    else
-        local svc_file="$HOME/.config/systemd/user/${SYSTEMD_SERVICE}"
-        [[ -f "$svc_file" ]] && { systemctl --user disable --now "$SYSTEMD_SERVICE" 2>/dev/null; rm -f "$svc_file"; systemctl --user daemon-reload; echo -e "  ${BGRN}✓ Removed systemd service.${RST}"; } || echo -e "  ${DIM}Nothing installed.${RST}"
+    local service_file="$HOME/.config/systemd/user/${SYSTEMD_SERVICE}"
+    [[ "$OS" == "Darwin" ]] && service_file=$LAUNCHAGENT_PLIST
+    if [[ ! -f "$service_file" ]]; then
+        if is_daemon_running; then
+            printf '%s\n' "NetPulse is still running without its expected service file. Stop it manually." >&2
+            return 1
+        fi
+        printf '%s\n' "No NetPulse background service installed."
+        return 0
     fi
-    echo ""
+
+    if [[ "$OS" == "Darwin" ]]; then
+        if is_daemon_running; then
+            launchctl unload "$service_file" || return 1
+        fi
+    else
+        systemctl --user disable --now "$SYSTEMD_SERVICE" || return 1
+    fi
+    if is_daemon_running; then
+        printf '%s\n' "NetPulse is still running. The service file was kept." >&2
+        return 1
+    fi
+    rm -f "$service_file" || return 1
+    if [[ "$OS" != "Darwin" ]]; then
+        systemctl --user daemon-reload || return 1
+    fi
+    printf '%s\n' "Removed the NetPulse background service."
 }
 
 # ── Commands ────────────────────────────────────────────────────────────────
 cmd_setup() {
-    echo ""
-    echo -e "  ${BRAND}${BOLD}NetPulse · Credential Setup${RST}"
-    echo -e "  ${DIM}$(repeat_char '─' 35)${RST}"
-    echo ""
-    has_credentials && {
-        local eu; eu=$(get_credential "$KEYCHAIN_ACCOUNT_USER")
-        echo -e "  ${YEL}⚠  Existing: ${BOLD}${eu}${RST} ${DIM}(will overwrite)${RST}"
-        echo ""
-    }
-    if [[ "$OS" == "Darwin" ]]; then
-        echo -e "  ${DIM}Stored securely in macOS Keychain.${RST}"
-    else
-        echo -e "  ${DIM}Stored securely in $CRED_FILE (chmod 600).${RST}"
+    local wifi_limit
+    read -rp "Daily data limit in MB (blank to disable): " wifi_limit || return 1
+    if [[ -n "$wifi_limit" && ! "$wifi_limit" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        printf '%s\n' "Enter a positive whole number of MB, or leave blank." >&2
+        return 1
     fi
-    echo ""
-    read -rp "$(echo -e "  ${BOLD}Username ${DIM}(e.g. 24BCExxxx)${RST}${BOLD}: ")" wifi_user
-    read -rsp "$(echo -e "  ${BOLD}Password${RST}${BOLD}: ")" wifi_pass; echo ""; echo ""
-    read -rp "$(echo -e "  ${BOLD}Daily Data Limit in MB ${DIM}(leave blank for none)${RST}${BOLD}: ")" wifi_limit; echo ""
-    
-    [[ -z "$wifi_user" || -z "$wifi_pass" ]] && { echo -e "  ${RED}✗ Username and Password cannot be empty.${RST}"; return 1; }
-    
-    store_credential "$KEYCHAIN_ACCOUNT_USER" "$wifi_user"
-    store_credential "$KEYCHAIN_ACCOUNT_PASS" "$wifi_pass"
-    store_credential "$KEYCHAIN_ACCOUNT_DATALIMIT" "$wifi_limit"
-    DATA_LIMIT="$wifi_limit"
-    
-    echo -e "  ${BGRN}${BOLD}✓ Setup complete!${RST}"; echo ""
+    (umask 077; printf '%s\n' "$wifi_limit" > "$DATA_LIMIT_FILE") || return 1
+    DATA_LIMIT=$wifi_limit
+    printf '%s\n' "Usage preference saved. No campus password is needed."
 }
 
 cmd_login() {
-    echo ""
-    echo -e "  ${BRAND}${BOLD}NetPulse · Manual Login${RST}"
-    echo -e "  ${DIM}$(repeat_char '─' 30)${RST}"
-    echo ""
-    has_credentials || { echo -e "  ${RED}✗ Run: netpulse setup${RST}"; echo ""; return 1; }
-    local ssid; ssid=$(get_ssid_fast)
-    echo -e "  ${DIM}Network:${RST}  ${BOLD}${ssid:-Not connected}${RST}"
-    if [[ -z "$ssid" ]]; then
-        echo -e "  ${RED}✗ Not connected to any WiFi.${RST}"; echo ""; return 0
-    fi
-    is_target_ssid "$ssid" || { echo -e "  ${YEL}⚠  Not on a VIT network.${RST}"; echo ""; return 0; }
-    has_internet && { echo -e "  ${BGRN}✓ Already online!${RST}"; echo ""; return 0; }
-    echo -e "  ${YEL}⟳ Logging in...${RST}"; echo ""
-    do_login && echo -e "  ${BGRN}${BOLD}✓ Connected!${RST}" || echo -e "  ${RED}${BOLD}✗ Failed.${RST}"
-    echo ""
+    print_portal_guidance >&2
+    return 1
 }
 
 cmd_status() {
@@ -888,10 +723,7 @@ cmd_status() {
 
     echo ""
     echo -e "  ${BOLD}${WHT}🔐 SERVICE${RST}"
-    has_credentials && {
-        local u; u=$(get_credential "$KEYCHAIN_ACCOUNT_USER")
-        printf "  ${DIM}%-14s${RST} ${WHT}%s${RST}  ${BGRN}✓${RST}\n" "User" "$u"
-    } || printf "  ${DIM}%-14s${RST} ${RED}Not set${RST}\n" "Credentials"
+    print_portal_guidance
 
     if is_daemon_running; then
         printf "  ${DIM}%-14s${RST} ${BGRN}${BOLD}● Running${RST}  ${DIM}(every %ds)${RST}\n" "Daemon" "$CHECK_INTERVAL"
@@ -907,7 +739,6 @@ cmd_dashboard() {
     tput civis 2>/dev/null
     trap 'tput cnorm 2>/dev/null; echo ""; exit 0' INT TERM EXIT
 
-    local login_count=0 last_login="Never"
     local uptime_start; uptime_start=$(date +%s)
     init_data_tracking
 
@@ -930,7 +761,7 @@ H
         echo -e "  ${DIM}$(repeat_char '─' 50)${RST}\n"
 
         local ssid rssi noise channel tx_rate
-        local local_ip gateway portal_active=false
+        local local_ip gateway
 
         ssid=$(get_ssid_fast)  # fast path
         local_ip=$(get_local_ip)
@@ -973,7 +804,7 @@ H
             printf "  ${DIM}%-14s${RST} ${BGRN}${BOLD}● Online${RST}  ${DIM}(%s)${RST}\n" "Internet" "$lat"
         else
             printf "  ${DIM}%-14s${RST} ${BRED}${BOLD}● Offline${RST}\n" "Internet"
-            is_captive_portal_active && { portal_active=true; printf "  ${DIM}%-14s${RST} ${YEL}${BOLD}⚠ Login needed${RST}\n" "Portal"; }
+            is_captive_portal_active && print_portal_guidance
         fi
         echo ""
 
@@ -986,16 +817,10 @@ H
             "$(format_bytes "$ti")" "$(format_bytes "$to")" "$(format_bytes $((ti+to)))"
         echo ""
 
-        echo -e "  ${BOLD}${WHT}🔐 AUTO-LOGIN${RST}"
-        echo -e "  ${DIM}$(repeat_char '─' 50)${RST}"
-        has_credentials && {
-            local u; u=$(get_credential "$KEYCHAIN_ACCOUNT_USER")
-            printf "  ${DIM}%-14s${RST} ${WHT}%s${RST}  ${BGRN}✓${RST}\n" "User" "$u"
-        }
+        echo -e "  ${BOLD}${WHT}NETWORK MONITOR${RST}"
         if is_daemon_running; then
             printf "  ${DIM}%-14s${RST} ${BGRN}${BOLD}● Running${RST}\n" "Daemon"
         fi
-        printf "  ${DIM}%-14s${RST} ${WHT}%d${RST}  ${DIM}(last: %s)${RST}\n" "Logins" "$login_count" "$last_login"
         local now elapsed hrs mins secs; now=$(date +%s); elapsed=$((now - uptime_start))
         hrs=$((elapsed/3600)); mins=$(((elapsed%3600)/60)); secs=$((elapsed%60))
         printf "  ${DIM}%-14s${RST} ${WHT}%02d:%02d:%02d${RST}\n" "Uptime" "$hrs" "$mins" "$secs"
@@ -1016,13 +841,6 @@ H
         echo -e "  ${DIM}$(repeat_char '─' 50)${RST}"
         echo -e "  ${DIM}Refreshes every ${CHECK_INTERVAL}s${RST}  ${DIM}│${RST}  ${BOLD}Ctrl+C${RST} ${DIM}to exit${RST}"
 
-        # Auto-login
-        if [[ "$portal_active" == true ]] && has_credentials && is_target_ssid "$ssid"; then
-            echo -e "  ${DIM}$(repeat_char '─' 42)${RST}"
-            echo -ne "  ${BGRN}Portal detected! Auto-logging in...${RST} "
-            do_login && { ((login_count++)) || true; last_login=$(short_time); }
-        fi
-
         sleep "$CHECK_INTERVAL"
     done
 }
@@ -1037,127 +855,39 @@ cmd_logs() {
 
 cmd_daemon() {
     log "━━━ Daemon started (v${VERSION}, interval=${CHECK_INTERVAL}s) ━━━"
-    local fc=0
     while true; do
-        do_check_and_login && fc=0 || ((fc++)) || true
-        
-        # Keep-alive
-        local ssid; ssid=$(get_ssid_fast)
-        if has_internet && is_target_ssid "$ssid"; then
-            curl -I https://1.1.1.1 --connect-timeout 2 -s -o /dev/null || true
-        fi
-        
+        rotate_log
+
         # Data limit check
         if [[ -n "${DATA_LIMIT:-}" && "$DATA_LIMIT" =~ ^[0-9]+$ ]]; then
             local usage; usage=$(get_data_usage)
             local _1 _2 ti to; read -r _1 _2 ti to _ _ <<< "$usage"
             local today_mb=$(( (ti + to) / 1048576 ))
             if (( today_mb >= DATA_LIMIT )); then
-                if [[ ! -f "/tmp/.netpulse-data-warned" ]]; then
+                if [[ ! -f "$DATA_WARN_FILE" ]]; then
                     notify "⚠️ Data Limit Exceeded ($today_mb MB / $DATA_LIMIT MB)"
                     log_warn "Data limit ($DATA_LIMIT MB) exceeded."
-                    touch "/tmp/.netpulse-data-warned"
+                    touch "$DATA_WARN_FILE"
                 fi
             else
-                rm -f "/tmp/.netpulse-data-warned" 2>/dev/null
+                rm -f "$DATA_WARN_FILE" 2>/dev/null
             fi
         fi
 
-        local st=$CHECK_INTERVAL
-        (( fc > 3 )) && { st=$(( CHECK_INTERVAL * (2**(fc-3)) )); (( st > 300 )) && st=300; log_warn "Backoff: ${st}s (fails=$fc)"; }
-        sleep "$st"
+        sleep "$CHECK_INTERVAL"
     done
 }
 
 cmd_faq() {
-    echo -e "\n  ${BOLD}${WHT}❓ FREQUENTLY ASKED QUESTIONS${RST}"
-    echo -e "  ${DIM}$(repeat_char '─' 50)${RST}\n"
-
-    echo -e "  ${BOLD}Q: How do I set up NetPulse for the first time?${RST}"
-    echo -e "  ${DIM}A:${RST} Run ${BCYN}netpulse setup${RST}. Enter your VIT registration"
-    echo -e "     number (e.g. ${WHT}24BCE0605${RST}) as the username, your WiFi"
-    echo -e "     password, and the network name you connect to (e.g."
-    echo -e "     ${WHT}T-VIT${RST}). Then run ${BCYN}netpulse install${RST} to enable"
-    echo -e "     automatic background login.\n"
-
-    echo -e "  ${BOLD}Q: I connect to different networks across campus.${RST}"
-    echo -e "  ${DIM}A:${RST} During setup, enter all network names separated by"
-    echo -e "     commas: ${WHT}T-VIT,M-VIT,T block,M block${RST}"
-    echo -e "     NetPulse will auto-login on any of them.\n"
-
-    echo -e "  ${BOLD}Q: How do I change my saved password or SSID?${RST}"
-    echo -e "  ${DIM}A:${RST} Just run ${BCYN}netpulse setup${RST} again. It will overwrite"
-    echo -e "     the old values.\n"
-
-    echo -e "  ${BOLD}Q: Where are my credentials stored?${RST}"
-    if [[ "$OS" == "Darwin" ]]; then
-        echo -e "  ${DIM}A:${RST} In the macOS Keychain (encrypted). Open ${WHT}Keychain"
-        echo -e "     Access${RST} and search for ${WHT}netpulse-autologin${RST} to view.\n"
-    else
-        echo -e "  ${DIM}A:${RST} In ${WHT}~/.netpulse-credentials${RST} with ${WHT}chmod 600${RST}"
-        echo -e "     (only your user can read it).\n"
-    fi
-
-    echo -e "  ${BOLD}Q: What is the background daemon / service?${RST}"
-    echo -e "  ${DIM}A:${RST} It runs silently, checking every 60s if you're on a"
-    echo -e "     target network without internet. If so, it auto-logs"
-    echo -e "     you in. It starts on boot automatically.\n"
-
-    echo -e "  ${BOLD}Q: How do I start/stop/check the daemon?${RST}"
-    echo -e "  ${DIM}A:${RST} ${BCYN}netpulse install${RST}   → Install & start"
-    echo -e "     ${BCYN}netpulse uninstall${RST} → Stop & remove"
-    echo -e "     ${BCYN}netpulse status${RST}    → See if it's running\n"
-
-    echo -e "  ${BOLD}Q: Login shows \"Failed\" or \"HTTP 000\".${RST}"
-    echo -e "  ${DIM}A:${RST} This usually means one of:"
-    echo -e "     ${DIM}•${RST} You're not on the campus WiFi (e.g. mobile hotspot)"
-    echo -e "     ${DIM}•${RST} The portal server ${WHT}10.10.0.1${RST} is unreachable"
-    echo -e "     ${DIM}•${RST} Your credentials are wrong → re-run ${BCYN}netpulse setup${RST}"
-    echo -e "     ${DIM}•${RST} The campus network is genuinely down\n"
-
-    echo -e "  ${BOLD}Q: It says \"Offline\" but I have internet.${RST}"
-    echo -e "  ${DIM}A:${RST} NetPulse checks Google, Apple, and Cloudflare to"
-    echo -e "     detect internet. Some networks or hotspots may block"
-    echo -e "     these. Try ${BCYN}netpulse status${RST} for a detailed check.\n"
-
-    echo -e "  ${BOLD}Q: What is the daily data limit?${RST}"
-    echo -e "  ${DIM}A:${RST} During setup, you can set a limit in MB (e.g. ${WHT}500${RST})."
-    echo -e "     The daemon will send a desktop notification when you"
-    echo -e "     exceed it. Leave blank during setup to disable.\n"
-
-    echo -e "  ${BOLD}Q: How do I completely uninstall NetPulse?${RST}"
-    echo -e "  ${DIM}A:${RST} Run these commands:"
-    echo -e "     ${BCYN}netpulse uninstall${RST}"
-    echo -e "     ${DIM}rm -f ~/.netpulse-autologin.log${RST}"
-    echo -e "     ${DIM}rm -f ~/.netpulse-data-usage.dat${RST}"
-    echo -e "     ${DIM}rm -f ~/.netpulse-history.dat${RST}"
-    if [[ "$OS" == "Darwin" ]]; then
-        echo -e "     Then remove keychain entries in Keychain Access"
-        echo -e "     (search for ${WHT}netpulse-autologin${RST}).\n"
-    else
-        echo -e "     ${DIM}rm -f ~/.netpulse-credentials${RST}\n"
-    fi
+    print_portal_guidance
+    printf '%s\n' "Run 'netpulse setup' to configure optional usage alerts."
+    printf '%s\n' "Run 'netpulse install' to start the usage monitor, or 'netpulse uninstall' to remove it."
+    printf '%s\n' "If upgrading, stop the old auto-login service before replacing the CLI."
 }
 
 cmd_logout() {
-    echo ""
-    echo -e "  ${BRAND}${BOLD}NetPulse · Captive Portal Logout${RST}"
-    echo -e "  ${DIM}$(repeat_char '─' 32)${RST}"
-    echo -e "  ${DIM}Terminating session...${RST}"
-    
-    local http_code
-    http_code=$(curl -s -m 5 -w '%{http_code}' "http://phc.prontonetworks.com/cgi-bin/authlogout" -o /dev/null) || true
-    
-    if [[ "$http_code" == "000" ]]; then
-        local gw; gw=$(get_gateway_ip)
-        if [[ -n "$gw" ]]; then
-            curl -s -m 5 "http://${gw}/cgi-bin/authlogout" -o /dev/null || true
-        fi
-    fi
-    
-    echo -e "  ${BGRN}✓ Logged out successfully.${RST}"
-    echo -e "  ${DIM}You can now connect another device.${RST}"
-    echo ""
+    print_portal_guidance >&2
+    return 1
 }
 
 cmd_export() {
@@ -1256,7 +986,6 @@ cmd_menubar() {
     
     echo "---"
     local script_path; script_path="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
-    echo "Login Now | bash='$script_path' param1=login terminal=false"
     echo "Open Dashboard | bash='$script_path' param1=dashboard terminal=true"
     echo "Export Data | bash='$script_path' param1=export terminal=true"
 }
@@ -1273,17 +1002,15 @@ B
 
     echo -e "  ${BOLD}${WHT}🚀 QUICK START${RST}"
     echo -e "  ${DIM}$(repeat_char '─' 50)${RST}"
-    echo -e "  ${DIM}1.${RST} Run ${BCYN}netpulse setup${RST} to save your VIT credentials"
-    echo -e "  ${DIM}2.${RST} Run ${BCYN}netpulse login${RST} to connect to the campus portal"
-    echo -e "  ${DIM}3.${RST} Run ${BCYN}netpulse install${RST} to auto-login in the background"
-    echo -e "  ${DIM}4.${RST} Done! NetPulse handles everything from here.\n"
+    print_portal_guidance
+    printf '%s\n\n' "Run 'netpulse status' for diagnostics or 'netpulse setup' for usage alerts."
 
     echo -e "  ${BOLD}${WHT}📋 COMMANDS${RST}"
     echo -e "  ${DIM}$(repeat_char '─' 50)${RST}"
     printf "  ${BCYN}%-14s${RST} %s\n" \
-        "setup" "Store credentials & target networks" \
-        "login" "One-shot portal login" \
-        "logout" "Disconnect from captive portal" \
+        "setup" "Set an optional daily data limit" \
+        "login" "Show official sign-in guidance" \
+        "logout" "Show official portal guidance" \
         "status" "Full network status" \
         "scan" "Smart WiFi Scanner" \
         "speedtest" "Download/upload speed test" \
@@ -1292,7 +1019,7 @@ B
         "export" "Export data usage to CSV" \
         "dashboard" "Live monitoring dashboard" \
         "logs" "View daemon logs" \
-        "install" "Install background service" \
+        "install" "Install background usage monitor" \
         "uninstall" "Remove background service" \
         "menubar" "Print macOS/Linux menubar plugin code" \
         "faq" "Troubleshooting & common questions" \
@@ -1302,23 +1029,9 @@ B
 
 # ── Interactive Sub-menus ───────────────────────────────────────────────────
 cmd_manage_login() {
-    if has_credentials; then
-        echo -e "\n  ${BRAND}${BOLD}NetPulse · Login Management${RST}\n"
-        echo -e "    ${BCYN}${BOLD}1${RST}  Login now"
-        echo -e "    ${BCYN}${BOLD}2${RST}  Logout (Disconnect)"
-        echo -e "    ${BCYN}${BOLD}3${RST}  Reconfigure credentials"
-        echo -e "    ${DIM}${BOLD}b${RST}  ${DIM}Back${RST}\n"
-        read -rp "$(echo -e "  ${BOLD}→ ${RST}")" sub_choice
-        case "$sub_choice" in
-            1) cmd_login; echo -e "  ${DIM}Press Enter...${RST}"; read -r ;;
-            2) cmd_logout; echo -e "  ${DIM}Press Enter...${RST}"; read -r ;;
-            3) cmd_setup; echo -e "  ${DIM}Press Enter...${RST}"; read -r ;;
-            *) return ;;
-        esac
-    else
-        cmd_setup
-        echo -e "  ${DIM}Press Enter...${RST}"; read -r
-    fi
+    print_portal_guidance
+    echo -e "  ${DIM}Press Enter...${RST}"
+    read -r
 }
 
 cmd_diagnostics() {
@@ -1411,11 +1124,6 @@ B
         local _1 _2 ti to; read -r _1 _2 ti to _ _ <<< "$usage"
         printf "  ${DIM}Data Today${RST}  ${BGRN}↓${RST}${WHT}%s${RST}  ${BCYN}↑${RST}${WHT}%s${RST}\n" "$(format_bytes "$ti")" "$(format_bytes "$to")"
 
-        has_credentials && {
-            local u; u=$(get_credential "$KEYCHAIN_ACCOUNT_USER")
-            echo -e "  ${DIM}User${RST}        ${WHT}${u}${RST}  ${BGRN}✓${RST}"
-        } || echo -e "  ${DIM}User${RST}        ${RED}Not set${RST}"
-
         if is_daemon_running; then
             echo -e "  ${DIM}Daemon${RST}      ${BGRN}● Running${RST}"
         elif [[ -f "$LAUNCHAGENT_PLIST" ]] || [[ -f "$HOME/.config/systemd/user/${SYSTEMD_SERVICE}" ]]; then
@@ -1427,11 +1135,7 @@ B
         echo -e "\n  ${DIM}$(repeat_char '─' 42)${RST}\n"
         echo -e "  ${BOLD}Select an option:${RST}\n"
 
-        if ! has_credentials; then
-            echo -e "    ${BGRN}${BOLD}1${RST}  Manage Login & Credentials  ${DIM}← start here${RST}"
-        else
-            echo -e "    ${BCYN}${BOLD}1${RST}  Manage Login & Credentials"
-        fi
+        echo -e "    ${BCYN}${BOLD}1${RST}  Campus sign-in guidance"
         echo -e "    ${BCYN}${BOLD}2${RST}  Smart WiFi Scanner"
         echo -e "    ${BCYN}${BOLD}3${RST}  Network Diagnostics"
         echo -e "    ${BCYN}${BOLD}4${RST}  Live Dashboard"

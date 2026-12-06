@@ -1,7 +1,6 @@
 name: Publish Package to GitHub Packages
 on:
-  release:
-    types: [published]
+  # GitHub releases are independent of npm and GitHub Packages publication.
   workflow_dispatch:
 
 jobs:

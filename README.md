@@ -1,5 +1,5 @@
 <h1 align="center">NetPulse</h1>
-<h3 align="center">Fast, zero-dependency campus WiFi auto-login</h3>
+<h3 align="center">Campus Wi-Fi and data-usage monitor</h3>
 
 <p align="center">
 <pre align="center">
@@ -11,8 +11,8 @@
 </p>
 <p align="center">
   <b>NetPulse</b> is an easy to use & powerful network utility.<br>
-  Automate captive portal logins, monitor your connection, and track your data usage right from the terminal.<br><br>
-  <i><b>Note:</b> This tool is specifically built for VIT students to authenticate with the campus Pronto networks.</i>
+  Monitor your connection and track your data usage right from the terminal.<br><br>
+  <i><b>Note:</b> This tool is specifically built for VIT students to monitor campus Wi-Fi.</i>
 </p>
 
 <p align="center">
@@ -39,12 +39,10 @@
 <br>
 
 ### Features
-- **Auto-Login Daemon**: Runs in the background (LaunchAgent on macOS, systemd on Linux). Automatically handles captive portals so you never see a login page.
-- **Menu Bar Plugin**: Generate a macOS (SwiftBar) or Linux (Argos) plugin to view status, switch networks, and see data usage straight from the menu bar!
-- **Captive Portal Logout**: Log out your current session so you can connect your phone or iPad to the campus WiFi without hitting the device limit.
+- **Background Usage Monitor**: Runs as a LaunchAgent on macOS or a user systemd service on Linux to notify you when you exceed your data limit.
+- **Menu Bar Plugin**: Generate a macOS (SwiftBar) or Linux (Argos) plugin to view status and data usage straight from the menu bar!
 - **Smart WiFi Scanner**: Scan nearby access points and get recommendations on the strongest network to connect to.
 - **Data Export**: Export your historical data usage to a CSV file for Excel/Numbers.
-- **Multi-Network Support**: Seamlessly switch between multiple campus WiFi networks (e.g. `T-VIT`, `M-VIT`) with the same credentials.
 - **Fast Status Dashboard**: Real-time stats on your WiFi signal, SNR, channel, data usage, and latency.
 - **Live Ping Monitor**: Trace packet loss and latency spikes in real-time.
 - **Speed Test**: Built-in CLI speed test (using Cloudflare CDN) without requiring external packages.
@@ -73,8 +71,15 @@ mkdir -p ~/.local/bin
 ln -sf $(pwd)/netpulse.sh ~/.local/bin/netpulse
 ```
 
+### Upgrade from 5.0.9 or earlier
+
+Run `netpulse uninstall` with your current installation and close any running NetPulse dashboards or manually started daemons **before** upgrading. Old processes or manual copies do not become safe just because a new CLI is installed. If you imported a menu-bar script, regenerate it with the new CLI. Use VIT’s official sign-in screen. If you used auto-login, consider changing that password through VIT.
+
+The update does not automatically delete older saved credentials. If you no longer need them, remove NetPulse’s saved Wi-Fi username and password in Keychain Access on macOS, or remove those entries from `~/.netpulse-credentials` on Linux. The optional old usage limit can still be read separately.
+
 ### Setup
-Save your WiFi credentials securely. On macOS, this uses the native Keychain. On Linux, it saves to a restricted file (`~/.netpulse-credentials` with 600 permissions).
+
+No campus credentials are needed. To configure optional usage alerts:
 
 ```bash
 netpulse setup
@@ -85,9 +90,9 @@ Run `netpulse` to open the interactive menu, or use direct commands:
 
 ```bash
 netpulse                # Open interactive menu
-netpulse setup          # Store credentials & target networks
-netpulse login          # One-shot portal login
-netpulse logout         # Disconnect from captive portal
+netpulse setup          # Set an optional daily data limit
+netpulse login          # Show official sign-in guidance
+netpulse logout         # Show official portal guidance
 netpulse status         # Print detailed network status
 netpulse scan           # Smart WiFi Scanner
 netpulse speedtest      # Run a quick ping/download/upload test
@@ -95,7 +100,7 @@ netpulse ping           # Live connection monitor
 netpulse data           # View data usage stats & history
 netpulse export         # Export data usage to CSV
 netpulse dashboard      # Open live-updating network monitor
-netpulse install        # Install the auto-login background daemon
+netpulse install        # Install the background usage monitor
 netpulse uninstall      # Remove the background daemon
 netpulse logs           # View logs from the background daemon
 netpulse menubar        # Print macOS/Linux menubar plugin code
@@ -104,18 +109,8 @@ netpulse faq            # Troubleshooting & common questions
 
 ### FAQ
 
-**Q: I connect to different networks across campus.**  
-**A:** During setup, enter all network names separated by commas: `T-VIT,M-VIT`. NetPulse will auto-login on any of them.
-
-**Q: Where are my credentials stored?**  
-**A:** On macOS, they are stored securely in the native **Keychain** (encrypted). On Linux, they are stored in `~/.netpulse-credentials` with `chmod 600` (only your user can read it).
-
-**Q: Login shows "Failed" or "HTTP 000".**  
-**A:** This usually means one of:
-- You're not on the campus WiFi (e.g. mobile hotspot).
-- The portal server `10.10.0.1` is unreachable.
-- Your credentials are wrong.
-- The campus network is genuinely down.
+**Q: How do I sign in?**
+**A:** Use VIT’s official Wi-Fi sign-in screen. NetPulse does not submit your password.
 
 **Q: It says "Offline" but I have internet.**  
 **A:** NetPulse checks Google, Apple, and Cloudflare to detect internet. Some networks or hotspots may block these. Try running `netpulse status` for a detailed check.

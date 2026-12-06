@@ -1,7 +1,7 @@
 {
   "name": "netpulse-wifi",
-  "version": "5.0.9",
-  "description": "Fast, zero-dependency campus WiFi auto-login",
+  "version": "5.0.10",
+  "description": "Campus Wi-Fi and data-usage monitor",
   "bin": {
     "netpulse": "netpulse.sh"
   },
