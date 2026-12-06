@@ -52,13 +52,17 @@
 
 ### Installation
 
-The easiest way to install NetPulse is globally via NPM:
+Download `netpulse-wifi-5.0.10.tgz` and `SHA256SUMS.txt` from the [NetPulse v5.0.10 GitHub release](https://github.com/ryanfer123/NetPulse/releases/tag/v5.0.10). If you have an older version running, [stop it before upgrading](#upgrade-from-509-or-earlier).
+
+From the download directory, verify the checksum and install the downloaded package:
 
 ```bash
-npm install -g netpulse-wifi
+shasum -a 256 -c SHA256SUMS.txt && npm install -g ./netpulse-wifi-5.0.10.tgz
 ```
 
-*(This allows you to run the `netpulse` command from anywhere in your terminal.)*
+On Linux, `sha256sum -c SHA256SUMS.txt` can be used in place of `shasum -a 256 -c SHA256SUMS.txt`.
+
+**Use the GitHub download, not the npm registry package.** The registry's `netpulse-wifi` install still selects v5.0.9, which does not include the login safety fix.
 
 **Manual Installation (No Node/NPM required):**
 If you don't have Node installed, you can simply clone and link the bash script:
